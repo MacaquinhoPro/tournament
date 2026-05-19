@@ -1,0 +1,418 @@
+"""
+MauroAgent: Connect-4 agent based on Monte-Carlo Tree Search (MCTS) with UCT.
+
+Design
+------
+The agent solves Connect-4 as the online decision problem on the AMG
+(Alternating Markov Game) induced by the board, using MCTS + UCB1 (UCT)
+as the core decision procedure. Three sub-strategies enrich the vanilla
+MCTS so the agent never loses against a random opponent and remains
+competitive against stronger ones:
+
+1. Tactical pre-filter (offline cost: 14 transitions per move):
+   - if the agent has an immediate connect-4, take it.
+   - else, if the opponent has an immediate connect-4, block it.
+
+2. Heuristic rollout policy (instead of pure random simulation):
+   - immediate win / block detection inside the playout,
+   - center-column preference (column 3 wins most lines in Connect-4),
+   - ε-greedy randomization to keep exploration in the rollouts.
+
+3. UCB1 (UCT) tree policy with configurable exploration constant `c`.
+
+The agent is intentionally parameterized so the analysis notebook can
+sweep `simulations`, `c_uct`, `rollout_epsilon` and the activation flags
+of each sub-strategy.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from connect4.policy import Policy
+
+
+ROWS, COLS = 6, 7
+CENTER = 3
+
+
+def current_player(board: np.ndarray) -> int:
+    """Infer the player to move from the board: -1 (Red) goes first."""
+    n_red = int(np.sum(board == -1))
+    n_yel = int(np.sum(board == 1))
+    return -1 if n_red == n_yel else 1
+
+
+def legal_moves(board: np.ndarray) -> list[int]:
+    return [c for c in range(COLS) if board[0, c] == 0]
+
+
+def drop(board: np.ndarray, col: int, player: int) -> np.ndarray:
+    new_board = board.copy()
+    for r in range(ROWS - 1, -1, -1):
+        if new_board[r, col] == 0:
+            new_board[r, col] = player
+            return new_board
+    raise ValueError(f"Column {col} is full")
+
+
+def winner(board: np.ndarray) -> int:
+    """Return 1 or -1 if there is a winner, 0 otherwise."""
+    for r in range(ROWS):
+        for c in range(COLS):
+            p = board[r, c]
+            if p == 0:
+                continue
+            if c + 3 < COLS and p == board[r, c + 1] == board[r, c + 2] == board[r, c + 3]:
+                return int(p)
+            if r + 3 < ROWS and p == board[r + 1, c] == board[r + 2, c] == board[r + 3, c]:
+                return int(p)
+            if r + 3 < ROWS and c + 3 < COLS and p == board[r + 1, c + 1] == board[r + 2, c + 2] == board[r + 3, c + 3]:
+                return int(p)
+            if r + 3 < ROWS and c - 3 >= 0 and p == board[r + 1, c - 1] == board[r + 2, c - 2] == board[r + 3, c - 3]:
+                return int(p)
+    return 0
+
+
+def is_terminal(board: np.ndarray) -> bool:
+    return winner(board) != 0 or not any(board[0] == 0)
+
+
+def immediate_win(board: np.ndarray, player: int) -> int | None:
+    for c in legal_moves(board):
+        if winner(drop(board, c, player)) == player:
+            return c
+    return None
+
+
+class _Node:
+    __slots__ = ("board", "to_move", "parent", "action", "children", "untried", "visits", "value")
+
+    def __init__(self, board: np.ndarray, to_move: int, parent: "_Node | None" = None, action: int | None = None):
+        self.board = board
+        self.to_move = to_move
+        self.parent = parent
+        self.action = action
+        self.children: list[_Node] = []
+        self.untried: list[int] = legal_moves(board)
+        self.visits = 0
+        # `value` accumulates reward from the perspective of the player who
+        # *moved into* this node, i.e. -to_move. UCT uses value/visits.
+        self.value = 0.0
+
+
+class Mauro(Policy):
+    """MCTS + UCT Connect-4 agent.
+
+    Parameters
+    ----------
+    simulations : int
+        Number of MCTS iterations (selection-expansion-simulation-backprop)
+        executed before deciding the move.
+    c_uct : float
+        Exploration constant of UCB1. Classic value is sqrt(2) ≈ 1.41.
+    use_tactical : bool
+        If True, the agent performs an immediate-win / forced-block check
+        before invoking MCTS.
+    use_heuristic_rollout : bool
+        If True, rollouts use immediate-win / block / center preference
+        with ε-greedy randomization. Otherwise rollouts are uniform random.
+    rollout_epsilon : float
+        Probability of taking a uniformly random move in the heuristic
+        rollout (only used when `use_heuristic_rollout` is True).
+    seed : int | None
+        Optional seed for reproducibility.
+    """
+
+    def __init__(
+        self,
+        simulations: int = 600,
+        c_uct: float = math.sqrt(2),
+        use_tactical: bool = True,
+        use_heuristic_rollout: bool = True,
+        rollout_epsilon: float = 0.15,
+        seed: int | None = None,
+    ) -> None:
+        self.simulations = simulations
+        self.c_uct = c_uct
+        self.use_tactical = use_tactical
+        self.use_heuristic_rollout = use_heuristic_rollout
+        self.rollout_epsilon = rollout_epsilon
+        self._seed = seed
+        self.rng = np.random.default_rng(seed)
+
+    def mount(self) -> None:
+        self.rng = np.random.default_rng(self._seed)
+
+    def act(self, s: np.ndarray) -> int:
+        board = np.asarray(s, dtype=int)
+        me = current_player(board)
+        opp = -me
+
+        if self.use_tactical:
+            win_move = immediate_win(board, me)
+            if win_move is not None:
+                return int(win_move)
+            block_move = immediate_win(board, opp)
+            if block_move is not None:
+                return int(block_move)
+
+        root = _Node(board.copy(), to_move=me)
+        for _ in range(self.simulations):
+            leaf = self._select(root)
+            if not is_terminal(leaf.board) and leaf.untried:
+                leaf = self._expand(leaf)
+            result = self._simulate(leaf)
+            self._backprop(leaf, result)
+
+        if not root.children:
+            return int(self.rng.choice(legal_moves(board)))
+        # robust move = most visited child
+        best = max(root.children, key=lambda n: n.visits)
+        return int(best.action)
+
+    def _select(self, node: _Node) -> _Node:
+        while not node.untried and node.children:
+            node = self._uct_choice(node)
+        return node
+
+    def _uct_choice(self, node: _Node) -> _Node:
+        log_n = math.log(node.visits + 1.0)
+        best, best_score = node.children[0], -float("inf")
+        for child in node.children:
+            if child.visits == 0:
+                return child
+            exploit = child.value / child.visits
+            explore = self.c_uct * math.sqrt(log_n / child.visits)
+            score = exploit + explore
+            if score > best_score:
+                best, best_score = child, score
+        return best
+
+    def _expand(self, node: _Node) -> _Node:
+        idx = int(self.rng.integers(len(node.untried)))
+        action = node.untried.pop(idx)
+        new_board = drop(node.board, action, node.to_move)
+        child = _Node(new_board, to_move=-node.to_move, parent=node, action=action)
+        node.children.append(child)
+        return child
+
+    def _simulate(self, node: _Node) -> int:
+        board = node.board.copy()
+        to_move = node.to_move
+        w = winner(board)
+        if w != 0:
+            return w
+        while True:
+            moves = legal_moves(board)
+            if not moves:
+                return 0
+            action = self._rollout_action(board, to_move, moves)
+            board = drop(board, action, to_move)
+            w = winner(board)
+            if w != 0:
+                return w
+            to_move = -to_move
+
+    def _rollout_action(self, board: np.ndarray, player: int, moves: list[int]) -> int:
+        if not self.use_heuristic_rollout:
+            return int(self.rng.choice(moves))
+        for c in moves:
+            if winner(drop(board, c, player)) == player:
+                return c
+        opp = -player
+        for c in moves:
+            if winner(drop(board, c, opp)) == opp:
+                return c
+        if self.rng.random() < self.rollout_epsilon:
+            return int(self.rng.choice(moves))
+        if CENTER in moves:
+            return CENTER
+        return min(moves, key=lambda c: abs(c - CENTER))
+
+    def _backprop(self, node: _Node, result: int) -> None:
+        cur = node
+        while cur is not None:
+            cur.visits += 1
+            if cur.parent is not None:
+                mover = -cur.to_move  # the player that moved into `cur`
+                if result == mover:
+                    cur.value += 1.0
+                elif result == 0:
+                    cur.value += 0.5
+            cur = cur.parent
+
+
+# ---------------------------------------------------------------------------
+# Mauro_v2: optimised agent with bitboards, tree reuse, fork detection and a
+# minimal opening book. Same API as Mauro; every improvement is gated behind
+# a flag so the notebook can run ablations.
+# ---------------------------------------------------------------------------
+
+from .bitboard import (
+    board_to_bitboard,
+    has_four,
+    drop_bb,
+    legal_moves_bb,
+    infer_last_move,
+)
+from .mcts import (
+    _NodeBB,
+    run_iteration,
+    find_double_threat,
+)
+
+
+def _immediate_win_bb(red: int, yellow: int, heights: list[int], player: int) -> int | None:
+    for c in legal_moves_bb(heights):
+        h = heights.copy()
+        r2, y2 = drop_bb(red, yellow, h, c, player)
+        if has_four(r2 if player == -1 else y2):
+            return c
+    return None
+
+
+class Mauro_v2(Policy):
+    """Stronger MCTS agent. Same algorithmic core as `Mauro`, but:
+      * board is stored and manipulated as two 64-bit bitboards (10-30x faster
+        winner checks → many more simulations per second);
+      * the MCTS tree is kept across `act()` calls and the relevant sub-tree
+        is promoted to root when the opponent replies (≈2x effective budget);
+      * the tactical pre-filter also detects forks (moves that create two
+        simultaneous win-in-1 threats);
+      * a one-entry opening book maps the empty board to column 3 (the
+        provably winning first move in Connect-4).
+    """
+
+    def __init__(
+        self,
+        simulations: int = 800,
+        c_uct: float = math.sqrt(2),
+        use_tactical: bool = True,
+        use_heuristic_rollout: bool = True,
+        rollout_epsilon: float = 0.15,
+        use_tree_reuse: bool = True,
+        use_fork_detection: bool = True,
+        use_opening_book: bool = True,
+        seed: int | None = None,
+    ) -> None:
+        self.simulations = simulations
+        self.c_uct = c_uct
+        self.use_tactical = use_tactical
+        self.use_heuristic_rollout = use_heuristic_rollout
+        self.rollout_epsilon = rollout_epsilon
+        self.use_tree_reuse = use_tree_reuse
+        self.use_fork_detection = use_fork_detection
+        self.use_opening_book = use_opening_book
+        self._seed = seed
+        self.rng = np.random.default_rng(seed)
+        self._cached_root: _NodeBB | None = None
+
+    def mount(self) -> None:
+        self.rng = np.random.default_rng(self._seed)
+        self._cached_root = None  # never carry tree across matches
+
+    def _player_to_move(self, red: int, yellow: int) -> int:
+        n_red = bin(red).count("1")
+        n_yel = bin(yellow).count("1")
+        return -1 if n_red == n_yel else 1
+
+    def _tactical_choice(
+        self, red: int, yellow: int, heights: list[int], me: int,
+    ) -> int | None:
+        opp = -me
+        # win-in-1
+        c = _immediate_win_bb(red, yellow, heights, me)
+        if c is not None:
+            return c
+        # block-in-1
+        c = _immediate_win_bb(red, yellow, heights, opp)
+        if c is not None:
+            return c
+        if self.use_fork_detection:
+            # If we have a forced win-in-2 (fork), take it.
+            c = find_double_threat(red, yellow, heights, me)
+            if c is not None:
+                return c
+        return None
+
+    def _get_or_build_root(
+        self, red: int, yellow: int, heights: list[int], me: int,
+    ) -> _NodeBB:
+        if not self.use_tree_reuse or self._cached_root is None:
+            return _NodeBB(red, yellow, heights, to_move=me)
+        cached = self._cached_root
+        if cached.red == red and cached.yellow == yellow:
+            return cached
+        col = infer_last_move(cached.red, cached.yellow, red, yellow)
+        if col is None:
+            return _NodeBB(red, yellow, heights, to_move=me)
+        for child in cached.children:
+            if child.action == col and child.red == red and child.yellow == yellow:
+                child.parent = None
+                child.action = None
+                return child
+        return _NodeBB(red, yellow, heights, to_move=me)
+
+    def act(self, s: np.ndarray) -> int:
+        board = np.asarray(s, dtype=int)
+        red, yellow, heights = board_to_bitboard(board)
+        me = self._player_to_move(red, yellow)
+
+        # 0) Opening book: empty board → centre.
+        if self.use_opening_book and red == 0 and yellow == 0:
+            self._cached_root = None  # tree from previous match no longer applies
+            return CENTER
+
+        # 1) Tactical pre-filter.
+        if self.use_tactical:
+            move = self._tactical_choice(red, yellow, heights, me)
+            if move is not None:
+                # Tactical moves bypass MCTS; the tree is no longer aligned
+                # with the position we're about to be in, so drop the cache.
+                self._cached_root = None
+                return int(move)
+
+        # 2) MCTS.
+        root = self._get_or_build_root(red, yellow, heights, me)
+        # Guard: if reused root is terminal or has no legal moves, fall back.
+        if root.terminal or not root.untried and not root.children:
+            self._cached_root = None
+            legal = legal_moves_bb(heights)
+            if not legal:
+                return 0
+            return int(self.rng.choice(legal))
+
+        budget = self.simulations - root.visits if self.use_tree_reuse else self.simulations
+        for _ in range(max(1, budget)):
+            run_iteration(
+                root, self.rng, self.c_uct,
+                self.use_heuristic_rollout, self.rollout_epsilon,
+            )
+
+        if not root.children:
+            self._cached_root = None
+            return int(self.rng.choice(legal_moves_bb(heights)))
+
+        best = max(root.children, key=lambda n: n.visits)
+
+        if self.use_tree_reuse:
+            best.parent = None
+            best.action = None
+            self._cached_root = best
+        else:
+            self._cached_root = None
+
+        # action stored on `best` was reset when promoting; recompute from heights diff
+        # via the column where heights of `root` and `best` differ.
+        # Simpler: track the original action before nulling it.
+        return int(self._last_action(root, best))
+
+    def _last_action(self, root: _NodeBB, best: _NodeBB) -> int:
+        for col, (h_root, h_best) in enumerate(zip(root.heights, best.heights)):
+            if h_best != h_root:
+                return col
+        # Should not happen: best is a child of root, exactly one column differs.
+        return CENTER

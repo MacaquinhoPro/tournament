@@ -1,0 +1,23 @@
+====================================================================================================
+BENCHMARK Connect-4  —  policy_mcts.MCTSAgent  vs  MauroAgent
+====================================================================================================
+
+>> 1) Defaults: MCTS(50) vs Mauro(600)   [16 partidas, mitad como Rojo / mitad como Amarillo]
+        MCTS(50)   1 - 15  Mauro(600)      (empates: 0)   score(MCTS(50))=  6.2%   tiempo:  129.7s   avg jugadas/partida: 22.9
+
+>> 2) Defaults: MCTS(50) vs Mauro_v2(800)   [16 partidas, mitad como Rojo / mitad como Amarillo]
+        MCTS(50)   1 - 15  Mauro_v2(800)   (empates: 0)   score(MCTS(50))=  6.2%   tiempo:   17.7s   avg jugadas/partida: 22.8
+
+>> 3) Igual presupuesto = 200 sims  (MCTS vs Mauro)   [16 partidas, mitad como Rojo / mitad como Amarillo]
+       MCTS(200)   5 - 11  Mauro(200)      (empates: 0)   score(MCTS(200))= 31.2%   tiempo:   72.6s   avg jugadas/partida: 28.7
+
+>> 4) Igual presupuesto = 200 sims  (MCTS vs Mauro_v2)   [16 partidas, mitad como Rojo / mitad como Amarillo]
+       MCTS(200)   5 - 10  Mauro_v2(200)   (empates: 1)   score(MCTS(200))= 34.4%   tiempo:   36.6s   avg jugadas/partida: 28.1
+
+>> 5) Mauro vs Mauro_v2  (mismo presupuesto)   [16 partidas, mitad como Rojo / mitad como Amarillo]
+      Mauro(400)   8 - 8   Mauro_v2(400)   (empates: 0)   score(Mauro(400))= 50.0%   tiempo:   85.9s   avg jugadas/partida: 34.0
+
+>> 6) MCTS con MÁS presupuesto (400) vs Mauro_v2(400)   [16 partidas, mitad como Rojo / mitad como Amarillo]
+       MCTS(400)   7 - 9   Mauro_v2(400)   (empates: 0)   score(MCTS(400))= 43.8%   tiempo:   77.6s   avg jugadas/partida: 27.7
+
+====================================================================================================
